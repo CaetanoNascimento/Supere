@@ -1,6 +1,6 @@
 # 🚀 SuperEofim — Deploy automatizado e seguro na AWS (Docker · ECR · EC2 · Terraform · SSM · CI/CD)
 
-Pipeline completo de **CI/CD** que constrói uma imagem Docker, publica no **Amazon ECR** e faz deploy em uma instância **EC2** via **AWS Systems Manager (SSM)** — infraestrutura provisionada por **Terraform** e tudo disparado por **GitHub Actions**, do build ao container no ar, sem clicar em nada no console e **sem SSH**.
+Pipeline completo de **CI/CD** que constrói uma imagem Docker, publica no **Amazon ECR** e faz deploy em uma instância **EC2** via **AWS Systems Manager (SSM)** — infraestrutura provisionada por **Terraform** (GitHub Actions) e deploy por uma **esteira genérica no Azure Pipelines**, reutilizável por qualquer app só com variáveis, do build ao container no ar com HTTPS, sem clicar em nada no console e **sem SSH**.
 
 > 💡 Projeto desenvolvido a partir da trilha **DevOps na prática** da [Maria Lazara](https://github.com/MariaLazara). O diferencial deste repositório é a camada de **segurança (DevSecOps)** aplicada em cima da trilha: autenticação sem credenciais fixas, menor privilégio, porta 22 fechada e nenhum valor sensível versionado.
 
@@ -10,14 +10,14 @@ Pipeline completo de **CI/CD** que constrói uma imagem Docker, publica no **Ama
 
 ```mermaid
 flowchart LR
-    Dev[💻 git push] --> GHA[⚙️ GitHub Actions]
-    GHA -->|OIDC, sem chave fixa| AWS{{🔑 IAM Role}}
-    GHA -->|docker build + push| ECR[(📦 Amazon ECR)]
-    GHA -->|ssm send-command| SSM[🛰️ AWS SSM]
+    Dev[💻 git push] --> AZ[⚙️ Azure Pipelines]
+    AZ -->|docker build + push| ECR[(📦 Amazon ECR)]
+    AZ -->|ssm send-command| SSM[🛰️ AWS SSM]
     SSM -->|Run Command, sem SSH| EC2[🖥️ EC2 Amazon Linux 2023]
     ECR -->|docker pull via IAM Role| EC2
-    Infra[📜 Terraform] -.->|cria infra + state no S3| EC2
-    User[🌐 Visitante] -->|HTTP 80| EC2
+    GHA[⚙️ GitHub Actions] -->|OIDC, sem chave fixa| Infra[📜 Terraform]
+    Infra -.->|cria infra + state no S3| EC2
+    User[🌐 Visitante] -->|HTTPS 443| Edge[🔒 Caddy edge] --> EC2
 ```
 
 ## 🧰 Stack
@@ -29,16 +29,18 @@ flowchart LR
 | Computação | **Amazon EC2** t3.micro, Amazon Linux 2023 |
 | Deploy / acesso remoto | **AWS Systems Manager** (Run Command) |
 | Infraestrutura como código | **Terraform** (state remoto no S3) |
-| CI/CD | **GitHub Actions** |
+| CI/CD | **Azure Pipelines** (deploy, esteira genérica) · **GitHub Actions** (Terraform) |
+| HTTPS / proxy | **Caddy** compartilhado entre os apps, certificados Let's Encrypt automáticos |
 | Autenticação | **OIDC** + **AWS IAM Roles** |
 
 ## 📁 Estrutura
 
 ```
 .
+├── azure-pipelines.yml         # esteira genérica de build + deploy (igual para todo app)
+├── docs/esteira-azure.md       # como usar a esteira em outros apps
 ├── .github/workflows/
-│   ├── terraform.yaml          # pipeline de infraestrutura
-│   └── deploy.yaml             # pipeline de build + deploy
+│   └── terraform.yaml          # pipeline de infraestrutura
 ├── infra-as-code/              # Terraform
 │   ├── backend.tf  provider.tf
 │   ├── ec2.tf                  # EC2 + Security Group (sem porta 22)
@@ -55,11 +57,14 @@ flowchart LR
 
 **1. Infraestrutura (Terraform)** — `workflow_dispatch` com escolha de `plan`, `apply` ou `destroy`. Provisiona EC2, Security Group e regras de rede. O `user_data` instala o Docker (habilitado no boot) e garante que o SSM Agent está ativo.
 
-**2. Aplicação (build + deploy)** — dispara no `push` quando algo em `supereofim/` muda (ou manualmente). Faz `docker build`, envia a imagem para o ECR com a tag do commit (`github.sha`) e `latest`, localiza a EC2 pela tag `Name=website_server` e executa o deploy com `aws ssm send-command`. O job espera o comando terminar, mostra a saída da instância no log e falha se o deploy falhar.
+**2. Aplicação (build + deploy, Azure Pipelines)** — `azure-pipelines.yml` é uma **esteira genérica**: o mesmo arquivo serve para qualquer app, e tudo que muda (nome, domínios, porta, Dockerfile, migrations, variáveis de ambiente) fica nas variáveis do pipeline no Azure. A cada push ela cria o repositório no ECR se faltar, builda e envia a imagem, acha a EC2 pela tag `Name` e publica via `aws ssm send-command`. Na EC2, um **Caddy compartilhado** atende todos os apps nas portas 80/443 com HTTPS automático; o container novo sobe ao lado do antigo, é testado e só então recebe o tráfego, então o deploy não derruba o site e uma versão quebrada nunca entra no ar. Guia completo em [`docs/esteira-azure.md`](docs/esteira-azure.md).
+
+Para este site, as variáveis no Azure são: `APP_NAME=supereofim`, `DOMAINS=supereofim.com.br www.supereofim.com.br`, `APP_PORT=80`, `DOCKERFILE=supereofim/dockerfile`, `BUILD_CONTEXT=supereofim` e as duas chaves AWS (secretas).
 
 ## 🔐 Decisões de segurança (o diferencial)
 
 - **Zero credenciais no GitHub.** A autenticação com a AWS usa **OIDC**: o GitHub Actions troca um token de curta duração por credenciais temporárias, via IAM Role. Não existe `AWS_SECRET_KEY` guardada em secret.
+- **Azure Pipelines com o mínimo de permissão.** A esteira de deploy usa a access key de um usuário IAM dedicado, guardada como variável secreta no Azure, que só envia imagens ao ECR e só pode rodar comandos SSM nas EC2 com a tag `Name` permitida (policy em [`docs/esteira-azure.md`](docs/esteira-azure.md)).
 - **Trust policy travada por repositório.** A role só pode ser assumida pelo meu repositório, usando o formato de `sub` com **IDs numéricos imutáveis** (`repo:usuario@ID/*`), que impede que um repositório de mesmo nome recriado por terceiros assuma a role.
 - **Deploy via SSM, porta 22 fechada.** Não há regra de SSH no Security Group, nem key pair na instância, nem chave `.pem` em secret. O deploy é feito por **SSM Run Command**, autenticado e auditado pelo IAM/CloudTrail.
 - **Menor privilégio por função.** A role da EC2 tem só `ReadOnly` no ECR (pull) e `AmazonSSMManagedInstanceCore`. A role de deploy só pode executar `ssm:SendCommand` em instâncias com a tag `Name=website_server`. Nenhuma usa `AdministratorAccess`.
@@ -105,7 +110,8 @@ terraform plan
 - [x] Deploy via **AWS SSM** (sem SSH, porta 22 fechada)
 - [x] Parametrizar valores sensíveis (variáveis Terraform + GitHub Secrets)
 - [ ] Scan de segurança no pipeline: **Trivy** (imagem), **tfsec/Checkov** (Terraform), **Gitleaks** (segredos)
-- [ ] Domínio próprio + **HTTPS** (Caddy ou Nginx + Let's Encrypt)
+- [x] Domínio próprio + **HTTPS** (Caddy + Let's Encrypt, proxy compartilhado entre apps)
+- [x] Esteira de deploy genérica e reutilizável (Azure Pipelines), com troca sem queda e rollback automático
 - [ ] **Elastic IP**
 - [ ] Observabilidade (CloudWatch ou Prometheus + Grafana)
 
